@@ -113,7 +113,8 @@ func (h *Handler) Handle(
 		math.IsInf(longitude, 0) ||
 		longitude < -180 ||
 		longitude > 180 ||
-		body.RecordedAt.IsZero() {
+		body.RecordedAt.IsZero() ||
+		body.RecordedAt.After(time.Now().Add(time.Minute)) {
 		domainerror.WriteProblem(
 			w,
 			http.StatusBadRequest,

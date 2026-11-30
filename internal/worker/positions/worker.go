@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -447,15 +448,6 @@ func (w *Worker) enqueue(t task) string {
 func (w *Worker) runWorker(ctx context.Context) {
 	defer w.workers.Done()
 
-	w.metrics.activeWorkers.Add(
-		ctx,
-		1,
-	)
-	defer w.metrics.activeWorkers.Add(
-		ctx,
-		-1,
-	)
-
 	for t := range w.queue {
 		w.metrics.queueSize.Add(
 			ctx,
@@ -466,8 +458,41 @@ func (w *Worker) runWorker(ctx context.Context) {
 			return
 		}
 
-		w.process(t)
+		w.runTask(t)
 	}
+}
+
+// runTask изолирует панику одной задачи от остальных задач пула.
+func (w *Worker) runTask(t task) {
+	w.metrics.activeWorkers.Add(context.Background(), 1)
+	defer w.metrics.activeWorkers.Add(context.Background(), -1)
+
+	started := time.Now()
+
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			w.logger.Error(
+				"position worker task panicked",
+				"trip_id", t.trip.ID,
+				"panic", recovered,
+				"stack", string(debug.Stack()),
+			)
+
+			// Паника считается неудачной обработкой запроса.
+			w.recordRequestResult("error", time.Since(started).Seconds())
+		}
+	}()
+
+	w.process(t)
+}
+
+// recordRequestResult записывает результат и длительность
+// с одинаковой меткой result.
+func (w *Worker) recordRequestResult(result string, seconds float64) {
+	attrs := metric.WithAttributes(attribute.String("result", result))
+
+	w.metrics.requests.Add(context.Background(), 1, attrs)
+	w.metrics.duration.Record(context.Background(), seconds, attrs)
 }
 
 func (w *Worker) process(t task) {
@@ -476,6 +501,9 @@ func (w *Worker) process(t task) {
 	token, exists := w.queued[t.trip.ID]
 	if !exists || token != t.token {
 		w.mu.Unlock()
+
+		// Задача извлечена из очереди, но уже отменена.
+		w.recordRequestResult("cancelled", 0)
 		return
 	}
 
@@ -536,11 +564,6 @@ func (w *Worker) process(t task) {
 
 	duration := time.Since(started).Seconds()
 
-	w.metrics.duration.Record(
-		context.Background(),
-		duration,
-	)
-
 	result := "success"
 
 	if err != nil {
@@ -568,11 +591,5 @@ func (w *Worker) process(t task) {
 		)
 	}
 
-	w.metrics.requests.Add(
-		context.Background(),
-		1,
-		metric.WithAttributes(
-			attribute.String("result", result),
-		),
-	)
+	w.recordRequestResult(result, duration)
 }
